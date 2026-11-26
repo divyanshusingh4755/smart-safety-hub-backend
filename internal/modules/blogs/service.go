@@ -3,8 +3,11 @@ package blogs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"go.uber.org/zap"
 )
@@ -12,6 +15,42 @@ import (
 type BlogService struct {
 	logger *zap.Logger
 	repo   *BlogRepo
+}
+
+var unsafeEncodedPath = regexp.MustCompile(
+	`(?i)%(?:2f|5c|0[0-9a-f]|1[0-9a-f]|7f)`,
+)
+
+func isSafeLandingPath(value string) bool {
+	value = strings.TrimSpace(value)
+
+	if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.Contains(value, "\\") || unsafeEncodedPath.MatchString(value) {
+		return false
+	}
+
+	for _, ch := range value {
+		if ch < 32 || ch == 127 {
+			return false
+		}
+	}
+
+	return true
+}
+
+type landingButton struct {
+	Label string `json:"label"`
+	Href  string `json:"href"`
+}
+
+func isValidLandingButton(button landingButton) bool {
+	label := strings.TrimSpace(button.Label)
+	href := strings.TrimSpace(button.Href)
+
+	if label == "" && href == "" {
+		return true
+	}
+
+	return label != "" && href != "" && isSafeLandingPath(href)
 }
 
 func NewBlogService(logger *zap.Logger, repo *BlogRepo) *BlogService {
@@ -64,15 +103,13 @@ func (s *BlogService) GetBlogByID(ctx context.Context, blogID string) (*BlogResp
 }
 
 func (s *BlogService) GetBlogBySlug(ctx context.Context, slug string) (*BlogResponse, error) {
+
 	blog, err := s.repo.GetBlogBySlug(ctx, slug)
 	if err != nil {
-		return nil, fmt.Errorf("error while getting blog from DB: %v", err)
+		return nil, fmt.Errorf("error while getting blog from DB: %w", err)
 	}
 
 	response := mapBlogResponse(blog)
-	if blog.Type != "page" {
-		return response, nil
-	}
 
 	pageConfig, err := s.GetPageConfig(ctx, blog.ID)
 	if err != nil {
@@ -80,7 +117,7 @@ func (s *BlogService) GetBlogBySlug(ctx context.Context, slug string) (*BlogResp
 			return response, nil
 		}
 
-		return nil, fmt.Errorf("getting landing page configuration: %w", err)
+		return nil, fmt.Errorf("getting content configuration: %w", err)
 	}
 
 	response.PageConfig = pageConfig
@@ -197,4 +234,237 @@ func (s *BlogService) GetPageConfig(ctx context.Context, blogID string) (*PageCo
 		InternalLinks: links,
 		Images:        images,
 	}, nil
+}
+
+var ErrInvalidLandingPage = errors.New("invalid content request")
+var ErrLandingPageSlugConflict = errors.New("slug is already used by a different content type")
+
+var ErrContentLayoutConflict = errors.New(
+	"slug is already used by a different content layout",
+)
+
+var landingPageSlugPattern = regexp.MustCompile(
+	`^[a-z0-9]+(-[a-z0-9]+)*$`,
+)
+
+func (s *BlogService) UpsertLandingPage(ctx context.Context, request UpsertLandingPageRequestDTO) (*UpsertLandingPageResponseDTO, error) {
+
+	if request.PageConfig.Layout != "country-landing" {
+		return nil, fmt.Errorf("%w: layout must be country-landing", ErrInvalidLandingPage)
+	}
+
+	response, err := s.UpsertContent(
+		ctx,
+		UpsertContentRequestDTO{
+			Title:           request.Title,
+			Slug:            request.Slug,
+			Type:            "page",
+			Excerpt:         request.Excerpt,
+			Content:         request.Content,
+			MetaTitle:       request.MetaTitle,
+			MetaDescription: request.MetaDescription,
+			IsPublished:     request.IsPublished,
+			PageConfig:      request.PageConfig,
+		},
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &UpsertLandingPageResponseDTO{
+		Status:      response.Status,
+		Message:     "Landing page saved successfully",
+		ID:          response.ID,
+		Slug:        response.Slug,
+		IsPublished: response.IsPublished,
+	}, nil
+}
+
+func (s *BlogService) UpsertContent(ctx context.Context, request UpsertContentRequestDTO) (*UpsertContentResponseDTO, error) {
+
+	request.Title = strings.TrimSpace(request.Title)
+	request.Slug = strings.TrimSpace(request.Slug)
+	request.Type = strings.TrimSpace(request.Type)
+	request.Content = strings.TrimSpace(request.Content)
+
+	if request.Title == "" || request.Content == "" {
+		return nil, fmt.Errorf("%w: title and content are required", ErrInvalidLandingPage)
+	}
+
+	if !landingPageSlugPattern.MatchString(request.Slug) {
+		return nil, fmt.Errorf("%w: invalid slug format", ErrInvalidLandingPage)
+	}
+
+	if request.Type != "post" && request.Type != "page" {
+		return nil, fmt.Errorf("%w: type must be post or page", ErrInvalidLandingPage)
+	}
+
+	config := &request.PageConfig
+
+	// Validate supported layouts.
+	if config.Layout != "standard" &&
+		config.Layout != "country-landing" {
+
+		return nil, fmt.Errorf("%w: invalid content layout", ErrInvalidLandingPage)
+	}
+
+	// Blog articles must use the standard layout.
+	if request.Type == "post" &&
+		config.Layout != "standard" {
+
+		return nil, fmt.Errorf("%w: blog posts must use standard layout", ErrInvalidLandingPage)
+	}
+
+	// Validate JSON configuration fields.
+	fields := []struct {
+		name     string
+		value    json.RawMessage
+		expected byte
+	}{
+		{"market", config.Market, '{'},
+		{"hero", config.Hero, '{'},
+		{"trust", config.Trust, '['},
+		{"components", config.Components, '{'},
+		{"sections", config.Sections, '{'},
+		{"finalCta", config.FinalCTA, '{'},
+		{"products", config.Products, '{'},
+	}
+
+	for _, field := range fields {
+		value := strings.TrimSpace(string(field.value))
+
+		if value == "" || !json.Valid([]byte(value)) || value[0] != field.expected {
+			return nil, fmt.Errorf("%w: invalid pageConfig.%s", ErrInvalidLandingPage, field.name)
+		}
+	}
+
+	// Market name is only required for country landing pages.
+	var market struct {
+		Name   string `json:"name"`
+		Region string `json:"region"`
+	}
+
+	if err := json.Unmarshal(config.Market, &market); err != nil {
+		return nil, fmt.Errorf("%w: invalid market configuration", ErrInvalidLandingPage)
+	}
+
+	if config.Layout == "country-landing" &&
+		strings.TrimSpace(market.Name) == "" {
+
+		return nil, fmt.Errorf("%w: market name is required", ErrInvalidLandingPage)
+	}
+
+	// Validate hero and final CTA buttons.
+	for _, raw := range []json.RawMessage{
+		config.Hero,
+		config.FinalCTA,
+	} {
+		var buttons struct {
+			PrimaryButton   landingButton `json:"primaryButton"`
+			SecondaryButton landingButton `json:"secondaryButton"`
+		}
+
+		if err := json.Unmarshal(raw, &buttons); err != nil {
+			return nil, fmt.Errorf("%w: invalid button configuration", ErrInvalidLandingPage)
+		}
+
+		if !isValidLandingButton(buttons.PrimaryButton) ||
+			!isValidLandingButton(buttons.SecondaryButton) {
+			return nil, fmt.Errorf("%w: invalid button label or URL", ErrInvalidLandingPage)
+		}
+	}
+
+	// Validate featured products.
+	var products struct {
+		Mode  string   `json:"mode"`
+		Slugs []string `json:"slugs"`
+	}
+
+	if err := json.Unmarshal(config.Products, &products); err != nil {
+		return nil, fmt.Errorf("%w: invalid products configuration", ErrInvalidLandingPage)
+	}
+
+	if products.Mode != "" && products.Mode != "manual" && products.Mode != "filter" {
+		return nil, fmt.Errorf("%w: invalid product selection mode", ErrInvalidLandingPage)
+	}
+
+	if len(products.Slugs) > 50 {
+		return nil, fmt.Errorf("%w: maximum 50 featured products allowed", ErrInvalidLandingPage)
+	}
+
+	for _, slug := range products.Slugs {
+		if strings.TrimSpace(slug) == "" {
+			return nil, fmt.Errorf("%w: empty product slug", ErrInvalidLandingPage)
+		}
+	}
+
+	// Validate section visibility values.
+	var sections map[string]bool
+
+	if err := json.Unmarshal(config.Sections, &sections); err != nil {
+		return nil, fmt.Errorf("%w: invalid section visibility", ErrInvalidLandingPage)
+	}
+
+	allowedSections := map[string]bool{
+		"trustStrip":  true,
+		"brands":      true,
+		"categories":  true,
+		"whyChooseUs": true,
+		"industries":  true,
+		"products":    true,
+		"leadForm":    true,
+		"faq":         true,
+		"finalCta":    true,
+	}
+
+	for section := range sections {
+		if !allowedSections[section] {
+			return nil, fmt.Errorf("%w: unsupported section %s", ErrInvalidLandingPage, section)
+		}
+	}
+
+	// Validate component insertions.
+	allowedComponents := map[string]bool{
+		"brands":      true,
+		"categories":  true,
+		"whyChooseUs": true,
+		"industries":  true,
+		"products":    true,
+		"leadForm":    true,
+		"faq":         true,
+	}
+
+	for i := range config.Insertions {
+		item := &config.Insertions[i]
+
+		item.Target = strings.TrimSpace(item.Target)
+
+		if !allowedComponents[item.Component] || item.Target == "" || (item.Position != "before" && item.Position != "after") {
+			return nil, fmt.Errorf("%w: invalid component insertion", ErrInvalidLandingPage)
+		}
+	}
+
+	// Validate internal links.
+	for i := range config.InternalLinks {
+		item := &config.InternalLinks[i]
+		item.Text = strings.TrimSpace(item.Text)
+		item.Href = strings.TrimSpace(item.Href)
+
+		if item.MaxOccurrences == 0 {
+			item.MaxOccurrences = 1
+		}
+
+		if item.Text == "" || !isSafeLandingPath(item.Href) || item.MaxOccurrences < 1 || item.MaxOccurrences > 100 {
+
+			return nil, fmt.Errorf("%w: invalid internal link", ErrInvalidLandingPage)
+		}
+	}
+
+	// Images remain manually managed.
+	if len(config.Images) > 0 {
+		return nil, fmt.Errorf("%w: upload images manually", ErrInvalidLandingPage)
+	}
+
+	return s.repo.UpsertContent(ctx, request)
 }

@@ -241,11 +241,16 @@ func Bootstrap(cfg Config) (*Container, func()) {
 
 			// Blogs
 			r.With(shared.HasScope("catalog:create")).Post("/upload-blog-image", uploadHandler.UploadImage)
+			// Bulk content APIs
+			r.With(shared.HasScope("catalog:create"), shared.HasScope("catalog:update")).Post("/blogs/upsert-landing-page", blogRestHandler.UpsertLandingPage)
+			r.With(shared.HasScope("catalog:create"), shared.HasScope("catalog:update")).Post("/blogs/upsert-content", blogRestHandler.UpsertContent)
+			// Standard CRUD APIs
 			r.With(shared.HasScope("catalog:create")).Post("/blogs", blogRestHandler.CreateBlog)
+			r.With(shared.HasScope("catalog:update")).Get("/blogs", blogRestHandler.GetAllBlogs)
+			r.With(shared.HasScope("catalog:update")).Get("/blogs/{id}", blogRestHandler.GetBlogByID)
 			r.With(shared.HasScope("catalog:update")).Patch("/blogs/{id}", blogRestHandler.UpdateBlog)
 			r.With(shared.HasScope("catalog:delete")).Delete("/blogs/{id}", blogRestHandler.DeleteBlog)
-			r.With(shared.HasScope("catalog:update")).Get("/blogs/{id}", blogRestHandler.GetBlogByID)
-			r.With(shared.HasScope("catalog:update")).Get("/blogs", blogRestHandler.GetAllBlogs)
+			// Content configuration APIs
 			r.With(shared.HasScope("catalog:update")).Put("/blogs/{id}/page-config", blogRestHandler.UpsertPageConfig)
 			r.With(shared.HasScope("catalog:update")).Get("/blogs/{id}/page-config", blogRestHandler.GetPageConfig)
 

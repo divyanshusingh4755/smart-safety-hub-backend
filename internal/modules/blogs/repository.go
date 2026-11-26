@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/smart-safety-hub/backend/shared"
@@ -25,7 +26,7 @@ func upsertPageConfigTx(ctx context.Context, tx *sqlx.Tx, blogID string, request
 			blog_id, layout, market, hero, trust, components, sections, final_cta, products	
 		)
 		SELECT id, $2, $3, $4, $5, $6, $7, $8, $9
-		FROM blogs WHERE id  = $1 AND type = 'page' ON CONFLICT (blog_id) Do UPDATE SET
+		FROM blogs WHERE id  = $1 AND type IN ('post', 'page') ON CONFLICT (blog_id) Do UPDATE SET
 			layout = EXCLUDED.layout,
             market = EXCLUDED.market,
             hero = EXCLUDED.hero,
@@ -406,4 +407,234 @@ func (r *BlogRepo) GetPageImages(ctx context.Context, blogID string) ([]BlogPage
 	`, blogID)
 
 	return items, err
+}
+
+func (r *BlogRepo) UpsertLandingPage(ctx context.Context, request UpsertLandingPageRequestDTO) (*UpsertLandingPageResponseDTO, error) {
+
+	response, err := r.UpsertContent(ctx, UpsertContentRequestDTO{
+		Title:           request.Title,
+		Slug:            request.Slug,
+		Type:            "page",
+		Excerpt:         request.Excerpt,
+		Content:         request.Content,
+		MetaTitle:       request.MetaTitle,
+		MetaDescription: request.MetaDescription,
+		IsPublished:     request.IsPublished,
+		PageConfig:      request.PageConfig,
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &UpsertLandingPageResponseDTO{
+		Status:      response.Status,
+		Message:     "Landing page saved successfully",
+		ID:          response.ID,
+		Slug:        response.Slug,
+		IsPublished: response.IsPublished,
+	}, nil
+}
+
+func (r *BlogRepo) UpsertContent(ctx context.Context, request UpsertContentRequestDTO) (*UpsertContentResponseDTO, error) {
+
+	tx, err := r.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	defer tx.Rollback()
+
+	var blogID string
+	var isPublished bool
+
+	query := `
+		INSERT INTO blogs (
+			title,
+			slug,
+			type,
+			excerpt,
+			content,
+			meta_title,
+			meta_description,
+			is_published,
+			published_at
+		)
+		VALUES (
+			$1,
+			$2,
+			$3,
+			$4,
+			$5,
+			$6,
+			$7,
+			COALESCE($8::boolean, FALSE),
+			CASE
+				WHEN $8::boolean = TRUE
+				THEN CURRENT_TIMESTAMP
+				ELSE NULL
+			END
+		)
+		ON CONFLICT (slug) DO UPDATE SET
+			title = EXCLUDED.title,
+			excerpt = EXCLUDED.excerpt,
+			content = EXCLUDED.content,
+			meta_title = EXCLUDED.meta_title,
+			meta_description = EXCLUDED.meta_description,
+
+			is_published = COALESCE(
+				$8::boolean,
+				blogs.is_published
+			),
+
+			published_at = CASE
+				WHEN $8::boolean = TRUE
+					AND blogs.is_published = FALSE
+				THEN CURRENT_TIMESTAMP
+
+				WHEN $8::boolean = FALSE
+				THEN NULL
+
+				ELSE blogs.published_at
+			END,
+
+			updated_at = CURRENT_TIMESTAMP
+
+		WHERE blogs.type = EXCLUDED.type
+
+		RETURNING id, is_published
+	`
+
+	err = tx.QueryRowxContext(
+		ctx,
+		query,
+		request.Title,
+		request.Slug,
+		request.Type,
+		request.Excerpt,
+		request.Content,
+		request.MetaTitle,
+		request.MetaDescription,
+		request.IsPublished,
+	).Scan(&blogID, &isPublished)
+
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrLandingPageSlugConflict
+		}
+
+		return nil, shared.PostgresError(err)
+	}
+
+	// Prevent accidental changes between standard and country landing layouts.
+	var existingLayout string
+
+	err = tx.GetContext(
+		ctx,
+		&existingLayout,
+		`SELECT layout
+		 FROM blog_page_configs
+		 WHERE blog_id = $1`,
+		blogID,
+	)
+
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	if err == nil && existingLayout != request.PageConfig.Layout {
+		return nil, ErrContentLayoutConflict
+	}
+
+	// Save configuration.
+	if err := upsertPageConfigTx(
+		ctx,
+		tx,
+		blogID,
+		request.PageConfig,
+	); err != nil {
+		return nil, fmt.Errorf("saving content configuration: %w", err)
+	}
+
+	// Replace component insertions.
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM blog_page_insertions
+		 WHERE blog_id = $1`,
+		blogID,
+	); err != nil {
+		return nil, err
+	}
+
+	for i, item := range request.PageConfig.Insertions {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO blog_page_insertions (
+				blog_id,
+				component,
+				target,
+				position,
+				sort_order
+			)
+			VALUES ($1, $2, $3, $4, $5)
+		`,
+			blogID,
+			item.Component,
+			item.Target,
+			item.Position,
+			i,
+		)
+
+		if err != nil {
+			return nil, shared.PostgresError(err)
+		}
+	}
+
+	// Replace internal links.
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM blog_page_internal_links
+		 WHERE blog_id = $1`,
+		blogID,
+	); err != nil {
+		return nil, err
+	}
+
+	for i, item := range request.PageConfig.InternalLinks {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO blog_page_internal_links (
+				blog_id,
+				text,
+				href,
+				max_occurrences,
+				sort_order
+			)
+			VALUES ($1, $2, $3, $4, $5)
+		`,
+			blogID,
+			item.Text,
+			item.Href,
+			item.MaxOccurrences,
+			i,
+		)
+
+		if err != nil {
+			return nil, shared.PostgresError(err)
+		}
+	}
+
+	// Preserve manually uploaded images. Do not update blogs.featured_image. Do not delete or replace blog_page_images.
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &UpsertContentResponseDTO{
+		Status:      "success",
+		Message:     "Content saved successfully",
+		ID:          blogID,
+		Slug:        request.Slug,
+		Type:        request.Type,
+		Layout:      request.PageConfig.Layout,
+		IsPublished: isPublished,
+	}, nil
 }

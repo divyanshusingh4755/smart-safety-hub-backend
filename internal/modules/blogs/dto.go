@@ -43,7 +43,7 @@ type BlogResponse struct {
 	PublishedAt     *time.Time             `json:"published_at"`
 	CreatedAt       time.Time              `json:"created_at"`
 	UpdatedAt       time.Time              `json:"updated_at"`
-	PageConfig      *PageConfigResponseDTO `json:"pageConfig",omitempty`
+	PageConfig      *PageConfigResponseDTO `json:"pageConfig,omitempty"`
 }
 
 type GetAllBlogs struct {
@@ -82,4 +82,47 @@ type PageConfigResponseDTO struct {
 	Insertions    []BlogPageInsertion    `json:"insertions"`
 	InternalLinks []BlogPageInternalLink `json:"internalLinks"`
 	Images        []BlogPageImage        `json:"images"`
+}
+
+type UpsertLandingPageRequestDTO struct {
+	Title           string  `json:"title" validate:"required"`
+	Slug            string  `json:"slug" validate:"required"`
+	Excerpt         *string `json:"excerpt"`
+	Content         string  `json:"content" validate:"required"`
+	MetaTitle       *string `json:"meta_title"`
+	MetaDescription *string `json:"meta_description"`
+	IsPublished     *bool   `json:"is_published"`
+
+	PageConfig PageConfigRequestDTO `json:"pageConfig" validate:"required"`
+}
+
+type UpsertLandingPageResponseDTO struct {
+	Status      string `json:"success"`
+	Message     string `json:"message"`
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	IsPublished bool   `json:"is_published"`
+}
+
+type UpsertContentRequestDTO struct {
+	Title           string  `json:"title" validate:"required"`
+	Slug            string  `json:"slug" validate:"required"`
+	Type            string  `json:"type" validate:"required,oneof=post page"`
+	Excerpt         *string `json:"excerpt"`
+	Content         string  `json:"content" validate:"required"`
+	MetaTitle       *string `json:"meta_title"`
+	MetaDescription *string `json:"meta_description"`
+	IsPublished     *bool   `json:"is_published"`
+
+	PageConfig PageConfigRequestDTO `json:"pageConfig" validate:"required"`
+}
+
+type UpsertContentResponseDTO struct {
+	Status      string `json:"success"`
+	Message     string `json:"message"`
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	Type        string `json:"type"`
+	Layout      string `json:"layout"`
+	IsPublished bool   `json:"is_published"`
 }
