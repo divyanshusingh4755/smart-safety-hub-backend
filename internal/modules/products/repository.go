@@ -247,7 +247,7 @@ func (r *ProductRepo) GetAllProducts(ctx context.Context, request ProductFilters
 	}
 
 	productQuery := selectFields + baseQuery + whereClauses +
-		" ORDER BY " + orderBy +
+		" ORDER BY " + orderBy + ", p.id ASC" +
 		" LIMIT ? OFFSET ?"
 
 	productArgs := append(args, request.Limit, offset)

@@ -176,7 +176,7 @@ func (b *ProductService) GetAllProducts(ctx context.Context, request ProductFilt
 	// Fetch all images for these products
 	mediaByProduct, err := b.repo.GetProductMediaForListing(ctx, productIDs)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch product listing media: %w")
+		return nil, fmt.Errorf("failed to fetch product listing media: %w", err)
 	}
 
 	// Fetch all variants for these products
