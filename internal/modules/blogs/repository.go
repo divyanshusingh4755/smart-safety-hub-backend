@@ -546,6 +546,15 @@ func (r *BlogRepo) UpsertContent(ctx context.Context, request UpsertContentReque
 		return nil, ErrContentLayoutConflict
 	}
 
+	if err := r.mergePendingPageImages(
+		ctx,
+		tx,
+		blogID,
+		request.PageConfig.Images,
+	); err != nil {
+		return nil, fmt.Errorf("merging page images: %w", err)
+	}
+
 	// Save configuration.
 	if err := upsertPageConfigTx(
 		ctx,
@@ -637,4 +646,92 @@ func (r *BlogRepo) UpsertContent(ctx context.Context, request UpsertContentReque
 		Layout:      request.PageConfig.Layout,
 		IsPublished: isPublished,
 	}, nil
+}
+
+func (r *BlogRepo) mergePendingPageImages(ctx context.Context, tx *sqlx.Tx, blogID string, images []BlogPageImage) error {
+	if len(images) == 0 {
+		return nil
+	}
+
+	var nextSortOrder int
+
+	err := tx.GetContext(
+		ctx,
+		&nextSortOrder,
+		`
+        SELECT COALESCE(MAX(sort_order), -1) + 1
+        FROM blog_page_images
+        WHERE blog_id = $1
+        `,
+		blogID,
+	)
+
+	if err != nil {
+		return fmt.Errorf("getting image sort order: %w", err)
+	}
+
+	for _, item := range images {
+		result, err := tx.ExecContext(
+			ctx,
+			`
+            UPDATE blog_page_images
+            SET alt = $4
+            WHERE id = (
+                SELECT id
+                FROM blog_page_images
+                WHERE blog_id = $1
+                  AND target = $2
+                  AND position = $3
+                ORDER BY sort_order ASC, id ASC
+                LIMIT 1
+            )
+            `,
+			blogID,
+			item.Target,
+			item.Position,
+			item.Alt,
+		)
+
+		if err != nil {
+			return fmt.Errorf("updating image configuration: %w", err)
+		}
+
+		affected, err := result.RowsAffected()
+
+		if err != nil {
+			return fmt.Errorf("checking image update: %w", err)
+		}
+
+		if affected > 0 {
+			continue
+		}
+
+		_, err = tx.ExecContext(
+			ctx,
+			`
+            INSERT INTO blog_page_images (
+                blog_id,
+                target,
+                position,
+                src,
+                alt,
+                sort_order
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            `,
+			blogID,
+			item.Target,
+			item.Position,
+			"",
+			item.Alt,
+			nextSortOrder,
+		)
+
+		if err != nil {
+			return fmt.Errorf("creating pending image configuration: %w", err)
+		}
+		nextSortOrder++
+	}
+
+	return nil
 }

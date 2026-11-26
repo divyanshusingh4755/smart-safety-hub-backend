@@ -461,9 +461,45 @@ func (s *BlogService) UpsertContent(ctx context.Context, request UpsertContentRe
 		}
 	}
 
-	// Images remain manually managed.
-	if len(config.Images) > 0 {
-		return nil, fmt.Errorf("%w: upload images manually", ErrInvalidLandingPage)
+	// Validate pending image configurations.
+	if len(config.Images) > 50 {
+		return nil, fmt.Errorf("%w: maximum 50 image configurations allowed", ErrInvalidLandingPage)
+	}
+
+	seenImages := make(map[string]struct{})
+
+	for i := range config.Images {
+		item := &config.Images[i]
+
+		item.Target = strings.TrimSpace(item.Target)
+		item.Position = strings.TrimSpace(item.Position)
+		item.Src = strings.TrimSpace(item.Src)
+		item.Alt = strings.TrimSpace(item.Alt)
+
+		if item.Target == "" {
+			return nil, fmt.Errorf("%w: image target is required", ErrInvalidLandingPage)
+		}
+
+		if item.Position != "before" && item.Position != "after" {
+			return nil, fmt.Errorf("%w: invalid image position", ErrInvalidLandingPage)
+		}
+
+		if item.Alt == "" {
+			return nil, fmt.Errorf("%w: image alt text is required", ErrInvalidLandingPage)
+		}
+
+		// Actual images must still be uploaded through the dashboard.
+		if item.Src != "" {
+			return nil, fmt.Errorf("%w: image src must be empty during content upsert", ErrInvalidLandingPage)
+		}
+
+		key := item.Target + "\x00" + item.Position
+
+		if _, exists := seenImages[key]; exists {
+			return nil, fmt.Errorf("%w: duplicate image target and position", ErrInvalidLandingPage)
+		}
+
+		seenImages[key] = struct{}{}
 	}
 
 	return s.repo.UpsertContent(ctx, request)
