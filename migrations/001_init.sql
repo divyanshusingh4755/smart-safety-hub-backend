@@ -188,7 +188,7 @@ CREATE TABLE social_accounts (
 
     -- prevents a user from having duplicate entries
     UNIQUE(user_id, platform)
-)
+);
 
 CREATE TABLE contacts (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

@@ -15,6 +15,12 @@ import (
 const (
 	cleanupMinimumAge = 7 * 24 * time.Hour
 	cleanupBatchLimit = 1000
+
+	cleanupReasonProtectedPrefix     = "protected_prefix"
+	cleanupReasonNotAllowedPrefix    = "not_allowed_prefix"
+	cleanupReasonRecentUpload        = "recent_upload"
+	cleanupReasonFolderMarker        = "folder_marker"
+	cleanupReasonMissingLastModified = "missing_last_modified"
 )
 
 type CleanupService struct {
@@ -34,6 +40,8 @@ func NewCleanupService(upload *UploadService, repository *CleanUpRepository) *Cl
 }
 
 // Scan identifies potentially unused S3 objects. This method does not delete or modify any files.
+// Scan identifies potentially unused S3 objects.
+// This method does not delete or modify any files.
 func (s *CleanupService) Scan(ctx context.Context) (*CleanupScanResponse, error) {
 	if s.upload.bucket == "" || s.upload.region == "" {
 		return nil, fmt.Errorf("S3 configuration is missing")
@@ -45,17 +53,27 @@ func (s *CleanupService) Scan(ctx context.Context) (*CleanupScanResponse, error)
 	}
 
 	response := &CleanupScanResponse{
-		UnusedFiles: make([]CleanupObject, 0),
+		UnusedFiles:       make([]CleanupObject, 0),
+		ProtectedFiles:    make([]CleanupProtectedObject, 0),
+		FolderStats:       make(map[string]*CleanupFolderStats),
+		MinimumAgeDays:    int(cleanupMinimumAge / (24 * time.Hour)),
+		DeletionEnabled:   os.Getenv("AWS_CLEANUP_DELETE_ENABLED") == "true",
+		AllowedPrefixes:   append([]string{}, s.allowedPrefixes...),
+		ProtectedPrefixes: append([]string{}, s.protectedPrefixes...),
 	}
 
 	cutoff := time.Now().UTC().Add(-cleanupMinimumAge)
+
 	paginator := s3.NewListObjectsV2Paginator(
 		s.upload.S3Client,
-		&s3.ListObjectsV2Input{Bucket: aws.String(s.upload.bucket)},
+		&s3.ListObjectsV2Input{
+			Bucket: aws.String(s.upload.bucket),
+		},
 	)
 
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
+
 		if err != nil {
 			return nil, fmt.Errorf("failed to list S3 objects: %w", err)
 		}
@@ -67,28 +85,88 @@ func (s *CleanupService) Scan(ctx context.Context) (*CleanupScanResponse, error)
 			response.TotalObjects++
 			response.TotalSizeBytes += size
 
-			// Protect objects referrenced by the database.
+			// Initialize folder-wise statistics.
+			folder := cleanupGetFolder(key)
+
+			stats, exists := response.FolderStats[folder]
+
+			if !exists {
+				stats = &CleanupFolderStats{}
+				response.FolderStats[folder] = stats
+			}
+
+			stats.TotalObjects++
+			stats.TotalSizeBytes += size
+
+			// Objects referenced by the database.
 			if _, exists := usedKeys[key]; exists {
 				response.UsedObjects++
+				stats.UsedObjects++
 				continue
 			}
 
-			// Protect unknown folders and recent uploads
-			if s.isProtected(key) || object.LastModified == nil || object.LastModified.After(cutoff) {
+			// Objects not referenced by the database.
+			response.UnreferencedObjects++
+			response.UnreferencedSizeBytes += size
+
+			stats.UnreferencedObjects++
+
+			// Determine why an unreferenced object is protected.
+			reason := s.getProtectionReason(key, object.LastModified, cutoff)
+
+			if reason != "" {
 				response.ProtectedObjects++
+				response.ProtectedSizeBytes += size
+				stats.ProtectedObjects++
+				stats.ProtectedSizeBytes += size
+
+				switch reason {
+				case cleanupReasonProtectedPrefix:
+					response.ProtectionBreakdown.ProtectedPrefix++
+
+				case cleanupReasonNotAllowedPrefix:
+					response.ProtectionBreakdown.NotAllowedPrefix++
+
+				case cleanupReasonRecentUpload:
+					response.ProtectionBreakdown.RecentUpload++
+
+				case cleanupReasonFolderMarker:
+					response.ProtectionBreakdown.FolderMarker++
+
+				case cleanupReasonMissingLastModified:
+					response.ProtectionBreakdown.MissingLastModified++
+				}
+
+				response.ProtectedFiles = append(
+					response.ProtectedFiles,
+					CleanupProtectedObject{
+						Key:          key,
+						URL:          s.objectURL(key),
+						SizeBytes:    size,
+						LastModified: object.LastModified,
+						Reason:       reason,
+					},
+				)
+
 				continue
 			}
 
+			// Unreferenced objects eligible for cleanup.
 			response.UnusedObjects++
 			response.UnusedSizeBytes += size
 
-			response.UnusedFiles = append(response.UnusedFiles,
+			stats.UnusedObjects++
+			stats.UnusedSizeBytes += size
+
+			response.UnusedFiles = append(
+				response.UnusedFiles,
 				CleanupObject{
 					Key:          key,
 					URL:          s.objectURL(key),
 					SizeBytes:    size,
 					LastModified: *object.LastModified,
-				})
+				},
+			)
 		}
 	}
 
@@ -204,25 +282,47 @@ func (s *CleanupService) DeleteUnused(ctx context.Context, keys []string) (*Clea
 	return response, nil
 }
 
-// isProtected prevents cleanup outside explicitly approved S3 folders.
-func (s *CleanupService) isProtected(key string) bool {
+// getProtectionReason returns the first applicable protection reason.
+// An empty reason means the object is eligible for cleanup.
+func (s *CleanupService) getProtectionReason(key string, lastModified *time.Time, cutoff time.Time) string {
+
+	// Protect empty keys and S3 folder markers.
 	if key == "" || strings.HasSuffix(key, "/") {
-		return true
+		return cleanupReasonFolderMarker
 	}
 
+	// Protected prefixes always take priority.
 	for _, prefix := range s.protectedPrefixes {
 		if strings.HasPrefix(key, prefix) {
-			return true
+			return cleanupReasonProtectedPrefix
 		}
 	}
+
+	// Check whether the object belongs to an approved folder.
+	allowed := false
 
 	for _, prefix := range s.allowedPrefixes {
 		if strings.HasPrefix(key, prefix) {
-			return false
+			allowed = true
+			break
 		}
 	}
 
-	return true
+	if !allowed {
+		return cleanupReasonNotAllowedPrefix
+	}
+
+	// Protect objects without modification timestamps.
+	if lastModified == nil {
+		return cleanupReasonMissingLastModified
+	}
+
+	// Protect recently uploaded objects.
+	if lastModified.After(cutoff) {
+		return cleanupReasonRecentUpload
+	}
+
+	return ""
 }
 
 func (s *CleanupService) objectURL(key string) string {
@@ -248,4 +348,15 @@ func cleanupParsePrefixes(value string) []string {
 	}
 
 	return prefixes
+}
+
+// cleanupGetFolder returns the top-level S3 folder.
+func cleanupGetFolder(key string) string {
+	parts := strings.SplitN(key, "/", 2)
+
+	if len(parts) == 2 && parts[0] != "" {
+		return parts[0]
+	}
+
+	return "(root)"
 }
