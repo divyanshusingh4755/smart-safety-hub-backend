@@ -65,7 +65,7 @@ func (r *CleanUpRepository) collectTableReferences(ctx context.Context, table st
 	query := fmt.Sprintf(`SELECT to_jsonb(t)::text FROM %s AS t`, table)
 	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
-		return fmt.Errorf("failed to scan table %s: %w", table, &err)
+		fmt.Errorf("failed to scan table %s: %w", table, err)
 	}
 
 	defer rows.Close()
