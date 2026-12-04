@@ -94,9 +94,14 @@ func Bootstrap(cfg Config) (*Container, func()) {
 	userService := user.NewUserService(l, userRepo, jwtManager)
 	userRestHandler := user.NewRestHandler(userService, v)
 
-	// upload
+	// Upload
 	uploadService := aws.NewUploadService(s3Client)
 	uploadHandler := aws.NewUploadHandler(uploadService, v)
+
+	// S3 Cleanup
+	cleanupRepository := aws.NewCleanupRepository(sqlxDB)
+	cleanupService := aws.NewCleanupService(uploadService, cleanupRepository)
+	cleanupHandler := aws.NewCleanupHandler(cleanupService)
 
 	// brand
 	brandRepo := brand.NewBrandRepo(sqlxDB)
@@ -214,6 +219,10 @@ func Bootstrap(cfg Config) (*Container, func()) {
 		v1.Group(func(r chi.Router) {
 			r.Use(jwtMiddleware)
 			// Protected Routes
+			// S3 Cleanup
+			r.With(shared.HasScope("catalog:create")).Post("/admin/aws/cleanup/scan", cleanupHandler.Scan)
+			r.With(shared.HasScope("catalog:create")).Post("/admin/aws/cleanup/delete", cleanupHandler.DeleteUnused)
+
 			// Brands
 			r.With(shared.HasScope("catalog:create")).Post("/upload-brand-image", uploadHandler.UploadImage)
 			r.With(shared.HasScope("catalog:create")).Post("/create-brand", brandRestHandler.CreateBrand)
