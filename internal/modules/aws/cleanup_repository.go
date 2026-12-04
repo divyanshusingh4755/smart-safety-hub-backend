@@ -61,11 +61,15 @@ func (r *CleanUpRepository) GetUsedObjectKeys(ctx context.Context, bucket string
 }
 
 func (r *CleanUpRepository) collectTableReferences(ctx context.Context, table string, bucket string, region string, usedKeys map[string]struct{}) error {
-	// Table names come exclusively from the internal list.
 	query := fmt.Sprintf(`SELECT to_jsonb(t)::text FROM %s AS t`, table)
-	rows, err := r.db.QueryContext(ctx, query)
+
+	rows, err := r.db.QueryxContext(ctx, query)
 	if err != nil {
-		fmt.Errorf("failed to scan table %s: %w", table, err)
+		return fmt.Errorf("failed to scan table %s: %w", table, err)
+	}
+
+	if rows == nil || rows.Rows == nil {
+		return fmt.Errorf("database returned nil rows for table %s", table)
 	}
 
 	defer rows.Close()
@@ -80,7 +84,7 @@ func (r *CleanUpRepository) collectTableReferences(ctx context.Context, table st
 	}
 
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("failed to complete scan of table %s: %w", table, &err)
+		return fmt.Errorf("failed to complete scan of table %s: %w", table, err)
 	}
 
 	return nil
