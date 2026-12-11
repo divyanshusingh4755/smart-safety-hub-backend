@@ -14,6 +14,7 @@ import (
 	"github.com/smart-safety-hub/backend/internal/modules/brand"
 	"github.com/smart-safety-hub/backend/internal/modules/categories"
 	"github.com/smart-safety-hub/backend/internal/modules/contacts"
+	"github.com/smart-safety-hub/backend/internal/modules/googlefeed"
 	"github.com/smart-safety-hub/backend/internal/modules/products"
 	"github.com/smart-safety-hub/backend/internal/modules/quotes"
 	"github.com/smart-safety-hub/backend/internal/modules/social"
@@ -138,6 +139,11 @@ func Bootstrap(cfg Config) (*Container, func()) {
 	blogService := blogs.NewBlogService(l, blogRepo)
 	blogRestHandler := blogs.NewRestHandler(blogService, v)
 
+	// Google Product Catalogue Feed
+	googleFeedRepo := googlefeed.NewRepository(sqlxDB)
+	googleFeedService := googlefeed.NewService(googleFeedRepo, "https://www.smartsafetyhub.com")
+	googleFeedHandler := googlefeed.NewHandler(googleFeedService)
+
 	// GRPC
 	grpcSrv := grpc.NewServer()
 
@@ -164,6 +170,9 @@ func Bootstrap(cfg Config) (*Container, func()) {
 	router.Use(c.Handler)
 	router.Route("/v1", func(v1 chi.Router) {
 		// Public Routes
+		// Public Google Product Catalogue Feed
+		v1.Get("/feeds/google-products.xml", googleFeedHandler.PublicFeed)
+
 		// Auth
 		v1.Post("/auth/register", userRestHandler.Register)
 		v1.Post("/auth/login", userRestHandler.Login)
@@ -219,6 +228,11 @@ func Bootstrap(cfg Config) (*Container, func()) {
 		v1.Group(func(r chi.Router) {
 			r.Use(jwtMiddleware)
 			// Protected Routes
+
+			// Google Product Catalogue Feed
+			r.With(shared.HasScope("catalog:update")).Get("/admin/google/products/preview", googleFeedHandler.Preview)
+			r.With(shared.HasScope("catalog:update")).Get("/admin/google/products/export.xml", googleFeedHandler.ExportXML)
+
 			// S3 Cleanup
 			r.With(shared.HasScope("catalog:create")).Post("/admin/aws/cleanup/scan", cleanupHandler.Scan)
 			r.With(shared.HasScope("catalog:create")).Post("/admin/aws/cleanup/delete", cleanupHandler.DeleteUnused)
